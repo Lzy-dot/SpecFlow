@@ -1,5 +1,9 @@
 # Spectral Heat Flow for Conservative Token Condensation in Vision-Language Models
 
+<p align="center">
+  <a href="assets/icml26_poster.pdf">Poster</a>
+</p>
+
 
 
 ## Contents
