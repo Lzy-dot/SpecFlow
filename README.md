@@ -2,13 +2,13 @@
 
 
 
-
 ## Contents
 
 - [Installation](#installation)
 - [Dataset](#dataset)
 - [Evaluation](#evaluation)
 - [Implementation](#implementation)
+- [Citation](#citation)
 - [Acknowledgement](#acknowledgement)
 
 ## Installation
@@ -65,6 +65,21 @@ scripts/v1_5/eval/
 
 
 Run the corresponding script after preparing the benchmark data.
+
+
+## Citation
+
+If you find SpecFlow useful, please consider giving our repository a star (⭐)
+and citing our [paper](https://openreview.net/pdf?id=QNdqUl17Un) :)
+
+```bibtex
+@inproceedings{li2026spectral,
+  title={Spectral Heat Flow for Conservative Token Condensation in Vision-Language Models},
+  author={Li, Zhaoyang and Li, Yanjun and Li, Wangkai and Chen, Yujia and Zhang, Tianzhu},
+  booktitle={Forty-Third International Conference on Machine Learning},
+  year={2026}
+}
+```
 
 
 ## Acknowledgement
