@@ -143,17 +143,34 @@ class LlavaMetaForCausalLM(ABC):
         vision_out = self.get_model().get_vision_tower()(images)
         if isinstance(vision_out, tuple):
             image_features, image_attentions = vision_out
-            image_attentions = image_attentions.float()
+            if isinstance(image_attentions, list):
+                image_attentions = [attn.float() for attn in image_attentions]
+            else:
+                image_attentions = image_attentions.float()
         else:
             image_features = vision_out
-            batch_size, num_tokens = image_features.shape[:2]
-            image_attentions = torch.full(
-                (batch_size, 1, 1, num_tokens),
-                1.0 / max(num_tokens, 1),
-                device=image_features.device,
-                dtype=torch.float32,
-            )
-        image_features = self.get_model().mm_projector(image_features)
+            if isinstance(image_features, list):
+                image_attentions = [
+                    torch.full(
+                        (feat.shape[0], 1, 1, feat.shape[1]),
+                        1.0 / max(feat.shape[1], 1),
+                        device=feat.device,
+                        dtype=torch.float32,
+                    )
+                    for feat in image_features
+                ]
+            else:
+                batch_size, num_tokens = image_features.shape[:2]
+                image_attentions = torch.full(
+                    (batch_size, 1, 1, num_tokens),
+                    1.0 / max(num_tokens, 1),
+                    device=image_features.device,
+                    dtype=torch.float32,
+                )
+        if isinstance(image_features, list):
+            image_features = [self.get_model().mm_projector(feat) for feat in image_features]
+        else:
+            image_features = self.get_model().mm_projector(image_features)
         return image_features, image_attentions
 
     def prepare_inputs_labels_for_multimodal(
@@ -161,7 +178,7 @@ class LlavaMetaForCausalLM(ABC):
         images, image_sizes=None
     ):
         vision_tower = self.get_vision_tower()
-        if vision_tower is None or images is None or input_ids.shape[1] == 1:
+        if vision_tower is None or images is None or (isinstance(images, list) and len(images) == 0) or input_ids.shape[1] == 1:
             return input_ids, position_ids, attention_mask, past_key_values, None, labels
 
         image_grid_shapes = None
@@ -177,6 +194,13 @@ class LlavaMetaForCausalLM(ABC):
             mm_patch_merge_type = getattr(self.config, 'mm_patch_merge_type', 'flat')
             image_aspect_ratio = getattr(self.config, 'image_aspect_ratio', 'square')
             if mm_patch_merge_type == 'flat':
+                height = width = self.get_vision_tower().num_patches_per_side
+                patch_tokens = height * width
+                if all(x.shape[1] == patch_tokens for x in image_features):
+                    image_grid_shapes = [
+                        [(c * patch_tokens, (c + 1) * patch_tokens, height, width) for c in range(x.shape[0])]
+                        for x in image_features
+                    ]
                 image_features = [x.flatten(0, 1) for x in image_features]
                 image_attns = [x[:, :, 0, :].permute(1, 0, 2).flatten(1).unsqueeze(1) for x in image_attns]
             elif mm_patch_merge_type.startswith('spatial'):
@@ -193,6 +217,8 @@ class LlavaMetaForCausalLM(ABC):
                         assert height * width == base_image_feature.shape[0]
                         grid_segments = [(0, base_token_num, height, width)]
                         if image_aspect_ratio == 'anyres':
+                            if image_sizes is None or image_idx >= len(image_sizes):
+                                raise ValueError("image_sizes must provide (width, height) for each image in anyres mode.")
                             num_patch_width, num_patch_height = get_anyres_image_grid_shape(image_sizes[image_idx], self.config.image_grid_pinpoints, self.get_vision_tower().config.image_size)
                             image_feature = image_feature.view(num_patch_height, num_patch_width, height, width, -1)
                             # Keep only CLS-to-patch attention for HeatFlow seed construction.
@@ -237,25 +263,42 @@ class LlavaMetaForCausalLM(ABC):
                 raise ValueError(f"Unexpected mm_patch_merge_type: {self.config.mm_patch_merge_type}")
         else:
             image_features, image_attns = self.encode_images(images)
-        if type(image_features) is not torch.Tensor and len(image_features) > 1:
-            image_features = torch.cat(image_features, dim=0)
-            image_attns = torch.stack(image_attns, dim=0) if image_attns[0].dim() == 3 else torch.cat(image_attns, dim=0)
-        elif type(image_features) is not torch.Tensor:
-            image_features = torch.cat(image_features, dim=0).unsqueeze(0)
-            image_attns = torch.cat(image_attns, dim=0).unsqueeze(0)
-        if image_attns.dim() == 3:
-            image_attns = image_attns.unsqueeze(2)
-
-        E = heat_flow_simple(image_attns, image_features)
 
         image_token_budget = getattr(self.config, 'specflow_token_budget', 192)
-        image_features = prune_tokens_with_quadtree(
-            image_features,
-            E,
-            new_image_token_num=image_token_budget,
-            image_attns=image_attns,
-            grid_shape=image_grid_shapes,
-        )
+        if isinstance(image_features, torch.Tensor):
+            if image_attns.dim() == 3:
+                image_attns = image_attns.unsqueeze(2)
+            if image_token_budget is not None and int(image_token_budget) < image_features.shape[1]:
+                E = heat_flow_simple(image_attns, image_features)
+                image_features = prune_tokens_with_quadtree(
+                    image_features,
+                    E,
+                    new_image_token_num=int(image_token_budget),
+                    image_attns=image_attns,
+                    grid_shape=image_grid_shapes,
+                )
+        else:
+            pruned_image_features = []
+            for idx, (feat, attn) in enumerate(zip(image_features, image_attns)):
+                feat_b = feat.unsqueeze(0) if feat.dim() == 2 else feat
+                if attn.dim() == 2:
+                    attn_b = attn.unsqueeze(0).unsqueeze(2)
+                elif attn.dim() == 3:
+                    attn_b = attn.unsqueeze(0)
+                else:
+                    attn_b = attn
+                if image_token_budget is not None and int(image_token_budget) < feat_b.shape[1]:
+                    grid_b = [image_grid_shapes[idx]] if image_grid_shapes is not None else None
+                    e_b = heat_flow_simple(attn_b, feat_b)
+                    feat_b = prune_tokens_with_quadtree(
+                        feat_b,
+                        e_b,
+                        new_image_token_num=int(image_token_budget),
+                        image_attns=attn_b,
+                        grid_shape=grid_b,
+                    )
+                pruned_image_features.append(feat_b.squeeze(0))
+            image_features = pruned_image_features
 
         # TODO: image start / end is not implemented here to support pretraining.
         if getattr(self.config, 'tune_mm_mlp_adapter', False) and getattr(self.config, 'mm_use_im_start_end', False):
@@ -285,15 +328,24 @@ class LlavaMetaForCausalLM(ABC):
         new_input_embeds = []
         new_labels = []
         cur_image_idx = 0
+        total_image_tokens = sum(int((x == IMAGE_TOKEN_INDEX).sum().item()) for x in input_ids)
+        num_encoded_images = len(image_features)
+        consume_dummy_on_text_only = num_encoded_images > total_image_tokens
+
         for batch_idx, cur_input_ids in enumerate(input_ids):
-            num_images = (cur_input_ids == IMAGE_TOKEN_INDEX).sum()
+            num_images = int((cur_input_ids == IMAGE_TOKEN_INDEX).sum().item())
             if num_images == 0:
-                cur_image_features = image_features[cur_image_idx]
                 cur_input_embeds_1 = self.get_model().embed_tokens(cur_input_ids)
-                cur_input_embeds = torch.cat([cur_input_embeds_1, cur_image_features[0:0]], dim=0)
+                if num_encoded_images > 0:
+                    dummy_idx = min(cur_image_idx, num_encoded_images - 1)
+                    cur_image_features = image_features[dummy_idx]
+                    cur_input_embeds = torch.cat([cur_input_embeds_1, cur_image_features[0:0]], dim=0)
+                    if consume_dummy_on_text_only and cur_image_idx < num_encoded_images:
+                        cur_image_idx += 1
+                else:
+                    cur_input_embeds = cur_input_embeds_1
                 new_input_embeds.append(cur_input_embeds)
                 new_labels.append(labels[batch_idx])
-                cur_image_idx += 1
                 continue
 
             image_token_indices = [-1] + torch.where(cur_input_ids == IMAGE_TOKEN_INDEX)[0].tolist() + [cur_input_ids.shape[0]]
@@ -313,12 +365,17 @@ class LlavaMetaForCausalLM(ABC):
                 cur_new_input_embeds.append(cur_input_embeds_no_im[i])
                 cur_new_labels.append(cur_labels_noim[i])
                 if i < num_images:
+                    if cur_image_idx >= num_encoded_images:
+                        raise ValueError(
+                            f"Found more <image> tokens ({total_image_tokens}) than provided images ({num_encoded_images})."
+                        )
                     cur_image_features = image_features[cur_image_idx]
                     cur_image_idx += 1
                     cur_new_input_embeds.append(cur_image_features)
                     cur_new_labels.append(torch.full((cur_image_features.shape[0],), IGNORE_INDEX, device=cur_labels.device, dtype=cur_labels.dtype))
 
-            cur_new_input_embeds = [x.to(self.device) for x in cur_new_input_embeds]
+            target_device = getattr(self, 'device', cur_input_embeds.device)
+            cur_new_input_embeds = [x.to(target_device) for x in cur_new_input_embeds]
 
             cur_new_input_embeds = torch.cat(cur_new_input_embeds)
             cur_new_labels = torch.cat(cur_new_labels)

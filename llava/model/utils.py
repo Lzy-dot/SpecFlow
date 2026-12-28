@@ -36,12 +36,15 @@ def heat_flow_simple(
     """Compute token energy by diffusing CLS-attention over a kNN feature graph."""
     B, H, _, N_tokens = attention.shape
     device = attention.device
-    dtype = features.dtype
+    if N_tokens == 0:
+        return torch.empty((B, 0), device=device, dtype=torch.float32)
 
     energy_maps = []
 
     for b in range(B):
-        cls_attn = attention[b, :, 0, :]
+        cls_attn = torch.nan_to_num(
+            attention[b, :, 0, :].float(), nan=0.0, posinf=0.0, neginf=0.0
+        ).clamp_min(0.0)
         if use_best_heads:
             entropy = -(cls_attn * torch.log(cls_attn + 1e-8)).sum(dim=-1)
             _, best_heads = torch.topk(-entropy, k=min(n_best, H))
@@ -51,7 +54,7 @@ def heat_flow_simple(
 
         seed = seed / (seed.sum() + 1e-8)
 
-        feat_norm = F.normalize(features[b], p=2, dim=-1)
+        feat_norm = F.normalize(features[b].float(), p=2, dim=-1)
         sim = torch.matmul(feat_norm, feat_norm.T)
 
         k = min(k_neighbors, N_tokens)
@@ -62,16 +65,14 @@ def heat_flow_simple(
 
         adj_sym = adj | adj.T
 
-        logits = sim.to(dtype)
-        masked_logits = logits.masked_fill(~adj_sym, float("-inf"))
+        masked_logits = sim.masked_fill(~adj_sym, float("-inf"))
 
         P = F.softmax(masked_logits, dim=-1)
         P = torch.nan_to_num(P, nan=0.0, posinf=0.0, neginf=0.0)
 
-        e = seed.to(dtype)
-        seed_d = seed.to(dtype)
+        e = seed
         for _ in range(diffusion_steps):
-            e = (1 - alpha) * seed_d + alpha * torch.matmul(P.T, e)
+            e = (1.0 - alpha) * seed + alpha * torch.matmul(P.T, e)
             e = e / (e.sum() + 1e-8)
 
         energy_maps.append(e)
@@ -129,11 +130,8 @@ def prune_tokens_with_quadtree(
             k = min(selection_budget, N)
             if k > 0:
                 _, selected_indices = torch.topk(energy_scores[b], k=k)
-                selected_indices, _ = torch.sort(selected_indices)
             else:
                 selected_indices = torch.empty(0, device=device, dtype=torch.long)
-
-        selected_tokens = image_tokens[b][selected_indices]
 
         current_num = len(selected_indices)
         if current_num < selection_budget:
@@ -148,13 +146,15 @@ def prune_tokens_with_quadtree(
                 _, top_indices = torch.topk(remaining_energies, min(num_to_add, len(remaining_indices)))
                 additional_indices = remaining_indices[top_indices]
                 selected_indices = torch.cat([selected_indices, additional_indices])
-                additional_tokens = image_tokens[b][additional_indices]
-                selected_tokens = torch.cat([selected_tokens, additional_tokens], dim=0)
         elif current_num > selection_budget:
             token_energies = energy_scores[b][selected_indices]
             _, keep_indices = torch.topk(token_energies, selection_budget)
             selected_indices = selected_indices[keep_indices]
-            selected_tokens = selected_tokens[keep_indices]
+
+        # Preserve original 2D raster / multi-crop token order (Eq. 14).
+        if selected_indices.numel() > 1:
+            selected_indices, _ = torch.sort(selected_indices)
+        selected_tokens = image_tokens[b][selected_indices]
 
         if use_coreset_sinks and n_sinks > 0:
             all_indices = torch.arange(N, device=device)
@@ -164,12 +164,13 @@ def prune_tokens_with_quadtree(
 
             if len(pruned_indices) > 0:
                 X_pruned = image_tokens[b][pruned_indices]
+                X_pruned_fp32 = X_pruned.float()
 
-                sink_mean = X_pruned.mean(dim=0, keepdim=True)
-                sinks = [sink_mean]
+                sink_mean_fp32 = X_pruned_fp32.mean(dim=0, keepdim=True)
+                sinks = [sink_mean_fp32.to(dtype)]
 
                 if n_sinks >= 2 and len(pruned_indices) > 1:
-                    distances = torch.norm(X_pruned - sink_mean, p=2, dim=-1)
+                    distances = torch.norm(X_pruned_fp32 - sink_mean_fp32, p=2, dim=-1)
                     farthest_idx = torch.argmax(distances)
                     sink_residual = X_pruned[farthest_idx:farthest_idx + 1]
                     sinks.append(sink_residual)
@@ -177,7 +178,7 @@ def prune_tokens_with_quadtree(
                 if n_sinks >= 3 and len(pruned_indices) > 2:
                     pruned_energies = energy_scores[b][pruned_indices]
                     weights = F.softmax(pruned_energies, dim=0)
-                    sink_weighted = (X_pruned * weights.unsqueeze(-1)).sum(dim=0, keepdim=True)
+                    sink_weighted = (X_pruned_fp32 * weights.unsqueeze(-1)).sum(dim=0, keepdim=True).to(dtype)
                     sinks.append(sink_weighted)
 
                 sinks_tensor = torch.cat(sinks[:n_sinks], dim=0)
@@ -268,7 +269,7 @@ def quadtree_split(E_grid: torch.Tensor,
         crop_h, crop_w = E_crop.shape
         if crop_h < 2 * min_size or crop_w < 2 * min_size:
             return False
-        return E_crop.std(unbiased=False) > threshold
+        return E_crop.float().std(unbiased=False) > threshold
 
     def split_recursive(y_start, y_end, x_start, x_end):
         h = y_end - y_start
